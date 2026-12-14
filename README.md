@@ -37,3 +37,6 @@ python3 run_oxcal_thera.py
 
 ## License
 GNU General Public License v3.0 (GPL-3.0) — aligned with the open-source Bayesian radiocarbon ecosystem (`Bchron` / `rcarbon`), with full attribution to Bronk Ramsey (1995, 2009) and Reimer et al. (`IntCal20`, 2020).
+
+## Interactive Aegean Bronze Age & IntCal20 Chronology Map
+Open [`aegean_thera_intcal20_map.html`](aegean_thera_intcal20_map.html) offline in any browser (zero external dependencies) to scrub through `1820–1420 BCE` across the Aegean alongside the real **`IntCal20`** calibration curve and `oxcal-gpu` 1-year Santorini eruption posterior.
