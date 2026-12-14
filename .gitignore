@@ -1,0 +1,6 @@
+*.bin
+oxcal_gpu
+oxcal-gpu
+data/
+__pycache__/
+*.pyc
