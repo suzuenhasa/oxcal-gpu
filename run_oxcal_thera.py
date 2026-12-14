@@ -9,7 +9,7 @@ structured as an OxCal 4-phase stratigraphic Sequence:
   Phase 2: Akrotiri Volcanic Destruction Layer (VDL — short-lived seeds/twigs sealed by the pumice!)
   --- TARGET BOUNDARY B[3]: THE MINOAN ERUPTION OF SANTORINI (THERA)! ---
   Phase 3: Post-Eruption LM IB (Crete — Myrtos-Pyrgos / Chania / Mochlos)"""
-import json, os, struct, subprocess
+import json, os, struct, subprocess, sys
 import numpy as np
 
 CURVE_FILE = "/home/suzunik/oxcal-gpu/data/intcal20.14c"
@@ -108,7 +108,7 @@ def main():
         f.write(mu_lut.tobytes())
         f.write(sig_lut.tobytes())
 
-    p = subprocess.run([BIN, in_bin, OUT_JSON], capture_output=True, text=True, check=True)
+    p = subprocess.run([BIN, in_bin, OUT_JSON] + sys.argv[1:], capture_output=True, text=True, check=True)
     print(p.stdout.strip())
 
 if __name__ == "__main__":
