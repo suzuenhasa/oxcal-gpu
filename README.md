@@ -22,17 +22,18 @@ Almost every radiocarbon-dated archaeological site, ancient DNA skeleton, and pa
 
 Evaluated on **28 real published Aegean Bronze Age `¹⁴C` determinations** (Manning et al. *Science* 2006; Friedrich et al. *Science* 2006; Bronk Ramsey et al. 2004) in a 4-phase stratigraphic sequence (`Middle Cycladic → Early LM IA → Akrotiri Volcanic Destruction Layer [VDL] → Post-Eruption LM IB`) on an RTX 2070:
 
-| Metric | `oxcal-gpu` (RTX 2070) | Compiled C++17 `-O3` CPU Oracle |
-| :--- | ---: | ---: |
-| **Workload** | **2,048 parallel chains × 50,000 sweeps = `102.4M` MCMC sweeps** | Same model & proposal kernel |
-| **Runtime & Throughput** | **`5.01 s`** (**`20.4M` sweeps/s**) | `294.81 s` (1T = **`58.8×`**) / `49.20 s` (8T OMP = **`9.8×`**) |
-| **Convergence** | **Gelman–Rubin `R̂ = 1.00222`** (across 2,048 independent chains) | Fully converged stationary posterior |
-| **Minoan Eruption Boundary (`B[3]`)** | **Mean = `1539 ± 13.9 BCE` \| Mode = `1534 BCE` \| 95.4% CI = `1573–1516 BCE`** | Recovers the hallmark `IntCal20` 16th-century BCE eruption shift |
+| Metric | `oxcal-gpu` (FP64) | `oxcal-gpu --precision hilo` *(0 `.f64` ops!)* | Compiled C++17 `-O3` CPU Oracle |
+| :--- | ---: | ---: | ---: |
+| **Workload** | **2,048 chains × 50,000 sweeps = `102.4M` sweeps** | Same model & proposal kernel | Same model & proposal kernel |
+| **Runtime & Throughput** | `4.92 s` (`20.8M` sweeps/s) | **`1.53 s`** (**`67.1M` sweeps/s — `3.23×` vs FP64!**) | `280.6 s` (1T = **`183.8×`**) / `63.3 s` (8T = **`41.5×`**) |
+| **Convergence** | `Gelman–Rubin R̂ = 1.00222` | **`Gelman–Rubin R̂ = 1.00229`** | Fully converged stationary posterior |
+| **Minoan Eruption (`B[3]`)** | `1539 ± 13.9 BCE` \| Mode `1534 BCE` \| `1573–1516 BCE` | **`1539 ± 13.9 BCE` \| Mode `1534 BCE` \| `1573–1516 BCE`** | Identical `IntCal20` 16th-century BCE posterior |
 
 ## Build & Run
 ```bash
 make ARCH=sm_75
 python3 run_oxcal_thera.py
+./oxcal_gpu thera_model.bin oxcal_hilo.json --precision hilo   # Pure FP32 + Hi-Lo accumulators (~3.2x faster on RTX!)
 ```
 
 ## License

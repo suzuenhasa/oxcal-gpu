@@ -46,6 +46,48 @@ __host__ __device__ static inline double randn(uint64_t& s) {
     return sqrt(-2.0 * log(u1)) * cos(6.2831853071795864769 * u2);
 }
 
+// Pure FP32 PRNG + FP32 Hi-Lo (Double-Single) accumulators -> ZERO .f64 PTX instructions!
+struct ds { float hi; float lo; };
+__device__ __forceinline__ ds quick_two_sum(float a, float b) {
+    float s = __fadd_rn(a, b);
+    return { s, __fsub_rn(b, __fsub_rn(s, a)) };
+}
+__device__ __forceinline__ ds two_sum(float a, float b) {
+    float s  = __fadd_rn(a, b);
+    float bb = __fsub_rn(s, a);
+    return { s, __fadd_rn(__fsub_rn(a, __fsub_rn(s, bb)), __fsub_rn(b, bb)) };
+}
+__device__ __forceinline__ ds two_prod(float a, float b) {
+    float p = __fmul_rn(a, b);
+    return { p, __fmaf_rn(a, b, -p) };
+}
+__device__ __forceinline__ ds ds_add_f(ds a, float b) {
+    ds s = two_sum(a.hi, b);
+    return quick_two_sum(s.hi, __fadd_rn(s.lo, a.lo));
+}
+__device__ __forceinline__ ds ds_add(ds a, ds b) {
+    ds s = two_sum(a.hi, b.hi);
+    return quick_two_sum(s.hi, __fadd_rn(s.lo, __fadd_rn(a.lo, b.lo)));
+}
+__device__ __forceinline__ ds ds_sub(ds a, ds b) { return ds_add(a, {-b.hi, -b.lo}); }
+__device__ __forceinline__ ds ds_mul(ds a, ds b) {
+    ds p = two_prod(a.hi, b.hi);
+    return quick_two_sum(p.hi, __fadd_rn(p.lo, __fmaf_rn(a.hi, b.lo, __fmul_rn(a.lo, b.hi))));
+}
+__device__ __forceinline__ ds ds_div_f(ds a, float b) {
+    float q1 = __fdiv_rn(a.hi, b);
+    ds r = ds_sub(a, two_prod(q1, b));
+    return quick_two_sum(q1, __fdiv_rn(r.hi, b));
+}
+__device__ __forceinline__ float u01f(uint64_t& s) {
+    return (float)(uint32_t)(xorshift64(s) >> 40) * (1.0f / 16777216.0f);
+}
+__device__ __forceinline__ float randnf(uint64_t& s) {
+    float u1 = fmaxf(u01f(s), 1e-12f);
+    float u2 = u01f(s);
+    return sqrtf(-2.0f * logf(u1)) * __cosf(6.283185307f * u2);
+}
+
 // Evaluate exact IntCal20 radiocarbon log-likelihood for calendar age theta (cal BP) in FP32
 __host__ __device__ static inline float c14_loglik_f(
     float theta_bp, float r_bp, float r_sig,
@@ -235,10 +277,130 @@ __global__ void oxcal_mcmc_kernel(
     );
 }
 
+// Pure FP32 MCMC + FP32 Hi-Lo (Double-Single) Moment Accumulators -> ZERO .f64 PTX instructions!
+__global__ void oxcal_mcmc_hilo_kernel(
+    StratModel mdl,
+    const float* __restrict__ curve_mu,
+    const float* __restrict__ curve_sig,
+    int n_chains, int n_sweeps, int burnin,
+    float2* __restrict__ b_means, float2* __restrict__ b_vars,
+    float2* __restrict__ t_means, float2* __restrict__ t_vars,
+    int hist_b_idx, int hist_y0, int hist_len, uint32_t* __restrict__ hist_out)
+{
+    int cid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (cid >= n_chains) return;
+
+    uint64_t rng = 0x9E3779B97F4A7C15ULL ^ ((uint64_t)(cid + 1) * 0xBF58476D1CE4E5B9ULL);
+    int P = mdl.n_phases;
+    int P1 = P + 1;
+    int S = mdl.n_samples;
+
+    float B[MAX_PHASES + 1];
+    float theta[MAX_SAMPLES];
+    float ll[MAX_SAMPLES];
+
+    float span = mdl.max_bp - mdl.min_bp;
+    for (int p = 0; p <= P; ++p) B[p] = mdl.max_bp - ((float)p / (float)P) * span;
+    for (int i = 0; i < S; ++i) {
+        int p = mdl.phase_of[i];
+        theta[i] = B[p + 1] + (0.2f + 0.6f * u01f(rng)) * (B[p] - B[p + 1]);
+        ll[i] = c14_loglik_f(theta[i], mdl.r_bp[i], mdl.r_sig[i], curve_mu, curve_sig);
+    }
+
+    ds sum_b[MAX_PHASES + 1], sum_b2[MAX_PHASES + 1];
+    ds sum_t[MAX_SAMPLES],    sum_t2[MAX_SAMPLES];
+    for (int p = 0; p <= P; ++p) { sum_b[p] = {0.0f, 0.0f}; sum_b2[p] = {0.0f, 0.0f}; }
+    for (int i = 0; i < S; ++i)  { sum_t[i] = {0.0f, 0.0f}; sum_t2[i] = {0.0f, 0.0f}; }
+
+    int n_kept = 0;
+    for (int sw = 0; sw < n_sweeps; ++sw) {
+        for (int i = 0; i < S; ++i) {
+            int p = mdl.phase_of[i];
+            float lo = B[p + 1], hi = B[p];
+            float step_sd = ((xorshift64(rng) & 7ULL) == 0ULL) ? 110.0f : 35.0f;
+            float prop = theta[i] + step_sd * randnf(rng);
+            if (prop > lo && prop < hi) {
+                float ll_new = c14_loglik_f(prop, mdl.r_bp[i], mdl.r_sig[i], curve_mu, curve_sig);
+                float dl = ll_new - ll[i];
+                if (dl >= 0.0f || logf(fmaxf(u01f(rng), 1e-12f)) < dl) {
+                    theta[i] = prop; ll[i] = ll_new;
+                }
+            }
+        }
+        for (int p = 0; p <= P; ++p) {
+            float hi = (p == 0) ? mdl.max_bp : B[p - 1];
+            float lo = (p == P) ? mdl.min_bp : B[p + 1];
+            for (int i = 0; i < S; ++i) {
+                if (mdl.phase_of[i] == p - 1 && theta[i] < hi) hi = theta[i];
+                if (mdl.phase_of[i] == p     && theta[i] > lo) lo = theta[i];
+            }
+            float step_sd = ((xorshift64(rng) & 7ULL) == 0ULL) ? 90.0f : 25.0f;
+            float prop = B[p] + step_sd * randnf(rng);
+            if (prop > lo + 1.0f && prop < hi - 1.0f) {
+                float dl_prior = 0.0f;
+                if (p > 0) dl_prior += -(float)mdl.phase_cnt[p - 1] * logf((B[p - 1] - prop) / (B[p - 1] - B[p]));
+                if (p < P) dl_prior += -(float)mdl.phase_cnt[p]     * logf((prop - B[p + 1]) / (B[p] - B[p + 1]));
+                float sp_old = B[0] - B[P];
+                float sp_new = ((p == 0) ? prop : B[0]) - ((p == P) ? prop : B[P]);
+                if (sp_new > 1.0f) dl_prior += -logf(sp_new / sp_old);
+                if (dl_prior >= 0.0f || logf(fmaxf(u01f(rng), 1e-12f)) < dl_prior) B[p] = prop;
+            }
+        }
+        if ((sw & 7) == 0) {
+            float delta = 45.0f * randnf(rng);
+            if (B[0] + delta < mdl.max_bp - 1.0f && B[P] + delta > mdl.min_bp + 1.0f) {
+                float dl_tot = 0.0f, ll_tmp[MAX_SAMPLES];
+                for (int i = 0; i < S; ++i) {
+                    ll_tmp[i] = c14_loglik_f(theta[i] + delta, mdl.r_bp[i], mdl.r_sig[i], curve_mu, curve_sig);
+                    dl_tot += (ll_tmp[i] - ll[i]);
+                }
+                if (dl_tot >= 0.0f || logf(fmaxf(u01f(rng), 1e-12f)) < dl_tot) {
+                    for (int p = 0; p <= P; ++p) B[p] += delta;
+                    for (int i = 0; i < S; ++i) { theta[i] += delta; ll[i] = ll_tmp[i]; }
+                }
+            }
+        }
+        if (sw >= burnin) {
+            n_kept++;
+            for (int p = 0; p <= P; ++p) { sum_b[p] = ds_add_f(sum_b[p], B[p]); sum_b2[p] = ds_add(sum_b2[p], two_prod(B[p], B[p])); }
+            for (int i = 0; i < S; ++i)  { sum_t[i] = ds_add_f(sum_t[i], theta[i]); sum_t2[i] = ds_add(sum_t2[i], two_prod(theta[i], theta[i])); }
+            if (hist_b_idx >= 0 && hist_out != nullptr) {
+                int y = (int)floorf(B[hist_b_idx] + 0.5f) - hist_y0;
+                if (y >= 0 && y < hist_len) atomicAdd(&hist_out[y], 1u);
+            }
+        }
+    }
+
+    float fn = (float)n_kept;
+    for (int p = 0; p < P1; ++p) {
+        ds m = ds_div_f(sum_b[p], fn);
+        ds v = ds_sub(ds_div_f(sum_b2[p], fn), ds_mul(m, m));
+        if (v.hi < 0.0f) v = {0.0f, 0.0f};
+        b_means[(size_t)cid * P1 + p] = make_float2(m.hi, m.lo);
+        b_vars[(size_t)cid * P1 + p]  = make_float2(v.hi, v.lo);
+    }
+    for (int i = 0; i < S; ++i) {
+        ds m = ds_div_f(sum_t[i], fn);
+        ds v = ds_sub(ds_div_f(sum_t2[i], fn), ds_mul(m, m));
+        if (v.hi < 0.0f) v = {0.0f, 0.0f};
+        t_means[(size_t)cid * S + i] = make_float2(m.hi, m.lo);
+        t_vars[(size_t)cid * S + i]  = make_float2(v.hi, v.lo);
+    }
+}
+
 int main(int argc, char** argv) {
     if (argc < 3) {
-        fprintf(stderr, "Usage: %s <model.bin> <out.json>\n", argv[0]);
+        fprintf(stderr, "Usage: %s <model.bin> <out.json> [--precision fp64|hilo]\n", argv[0]);
         return 1;
+    }
+    bool use_hilo = false;
+    for (int i = 3; i < argc; ++i) {
+        if (strcmp(argv[i], "--precision") == 0 && i + 1 < argc) {
+            ++i;
+            if (strcmp(argv[i], "hilo") == 0) use_hilo = true;
+            else if (strcmp(argv[i], "fp64") == 0) use_hilo = false;
+            else { fprintf(stderr, "Unknown precision '%s' (use fp64 or hilo)\n", argv[i]); return 1; }
+        }
     }
     FILE* fin = fopen(argv[1], "rb");
     if (!fin) { perror("fopen"); return 1; }
@@ -271,24 +433,50 @@ int main(int argc, char** argv) {
 
     int blk = 128;
     int grd = (n_chains + blk - 1) / blk;
-    CHECK_CUDA(cudaDeviceSynchronize());
-    auto tg0 = std::chrono::high_resolution_clock::now();
-    oxcal_mcmc_kernel<<<grd, blk>>>(
-        mdl, d_mu, d_sig, n_chains, n_sweeps, burnin,
-        d_bm, d_bv, d_tm, d_tv, hist_b_idx, hist_y0, hist_len, d_hist
-    );
-    CHECK_CUDA(cudaGetLastError());
-    CHECK_CUDA(cudaDeviceSynchronize());
-    auto tg1 = std::chrono::high_resolution_clock::now();
-    double gpu_sec = std::chrono::duration<double>(tg1 - tg0).count();
-
     std::vector<double> h_bm((size_t)n_chains * P1), h_bv((size_t)n_chains * P1);
     std::vector<double> h_tm((size_t)n_chains * S),  h_tv((size_t)n_chains * S);
     std::vector<uint32_t> h_hist(hist_len);
-    CHECK_CUDA(cudaMemcpy(h_bm.data(), d_bm, h_bm.size() * 8, cudaMemcpyDeviceToHost));
-    CHECK_CUDA(cudaMemcpy(h_bv.data(), d_bv, h_bv.size() * 8, cudaMemcpyDeviceToHost));
-    CHECK_CUDA(cudaMemcpy(h_tm.data(), d_tm, h_tm.size() * 8, cudaMemcpyDeviceToHost));
-    CHECK_CUDA(cudaMemcpy(h_tv.data(), d_tv, h_tv.size() * 8, cudaMemcpyDeviceToHost));
+
+    double gpu_sec = 0.0;
+    if (use_hilo) {
+        float2 *d_bm2 = nullptr, *d_bv2 = nullptr, *d_tm2 = nullptr, *d_tv2 = nullptr;
+        CHECK_CUDA(cudaMalloc(&d_bm2, (size_t)n_chains * P1 * 8));
+        CHECK_CUDA(cudaMalloc(&d_bv2, (size_t)n_chains * P1 * 8));
+        CHECK_CUDA(cudaMalloc(&d_tm2, (size_t)n_chains * S  * 8));
+        CHECK_CUDA(cudaMalloc(&d_tv2, (size_t)n_chains * S  * 8));
+        CHECK_CUDA(cudaDeviceSynchronize());
+        auto tg0 = std::chrono::high_resolution_clock::now();
+        oxcal_mcmc_hilo_kernel<<<grd, blk>>>(
+            mdl, d_mu, d_sig, n_chains, n_sweeps, burnin,
+            d_bm2, d_bv2, d_tm2, d_tv2, hist_b_idx, hist_y0, hist_len, d_hist
+        );
+        CHECK_CUDA(cudaGetLastError());
+        CHECK_CUDA(cudaDeviceSynchronize());
+        gpu_sec = std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - tg0).count();
+
+        std::vector<float2> t_bm(h_bm.size()), t_bv(h_bv.size()), t_tm(h_tm.size()), t_tv(h_tv.size());
+        CHECK_CUDA(cudaMemcpy(t_bm.data(), d_bm2, t_bm.size() * 8, cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(t_bv.data(), d_bv2, t_bv.size() * 8, cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(t_tm.data(), d_tm2, t_tm.size() * 8, cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(t_tv.data(), d_tv2, t_tv.size() * 8, cudaMemcpyDeviceToHost));
+        for (size_t i = 0; i < h_bm.size(); ++i) { h_bm[i] = (double)t_bm[i].x + (double)t_bm[i].y; h_bv[i] = (double)t_bv[i].x + (double)t_bv[i].y; }
+        for (size_t i = 0; i < h_tm.size(); ++i) { h_tm[i] = (double)t_tm[i].x + (double)t_tm[i].y; h_tv[i] = (double)t_tv[i].x + (double)t_tv[i].y; }
+        cudaFree(d_bm2); cudaFree(d_bv2); cudaFree(d_tm2); cudaFree(d_tv2);
+    } else {
+        CHECK_CUDA(cudaDeviceSynchronize());
+        auto tg0 = std::chrono::high_resolution_clock::now();
+        oxcal_mcmc_kernel<<<grd, blk>>>(
+            mdl, d_mu, d_sig, n_chains, n_sweeps, burnin,
+            d_bm, d_bv, d_tm, d_tv, hist_b_idx, hist_y0, hist_len, d_hist
+        );
+        CHECK_CUDA(cudaGetLastError());
+        CHECK_CUDA(cudaDeviceSynchronize());
+        gpu_sec = std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - tg0).count();
+        CHECK_CUDA(cudaMemcpy(h_bm.data(), d_bm, h_bm.size() * 8, cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(h_bv.data(), d_bv, h_bv.size() * 8, cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(h_tm.data(), d_tm, h_tm.size() * 8, cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(h_tv.data(), d_tv, h_tv.size() * 8, cudaMemcpyDeviceToHost));
+    }
     CHECK_CUDA(cudaMemcpy(h_hist.data(), d_hist, h_hist.size() * 4, cudaMemcpyDeviceToHost));
 
     // Exact Compiled C++17 (-O3) CPU 1T & 8T Oracle Verification (same seed & RNG on first 16 chains!)
@@ -354,8 +542,8 @@ int main(int argc, char** argv) {
     }
 
     double tot_sweeps = (double)n_chains * n_sweeps;
-    printf("oxcal-gpu (IntCal20): %d parallel chains x %d sweeps = %.1fM Bayesian MCMC sweeps (%d samples, %d phases)\n",
-           n_chains, n_sweeps, tot_sweeps / 1e6, S, mdl.n_phases);
+    printf("oxcal-gpu [%s] (IntCal20): %d parallel chains x %d sweeps = %.1fM Bayesian MCMC sweeps (%d samples, %d phases)\n",
+           use_hilo ? "hilo" : "fp64", n_chains, n_sweeps, tot_sweeps / 1e6, S, mdl.n_phases);
     printf("  GPU (RTX 2070) = %.4f s (%.1fM sweeps/s) | CPU 1T (-O3) est = %.2f s (%.1fx) | CPU 8T est = %.2f s (%.1fx)\n",
            gpu_sec, tot_sweeps / gpu_sec / 1e6, cpu1t_est, cpu1t_est / gpu_sec, cpu8t_est, cpu8t_est / gpu_sec);
     printf("  CPU Oracle Exact-Seed Parity (16 chains): max_boundary_diff = %.2e yr | Gelman-Rubin R-hat = %.5f\n",
